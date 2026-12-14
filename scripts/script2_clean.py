@@ -41,16 +41,12 @@ Requires: pandas, openpyxl, rapidfuzz
 
 # ----------- IMPORTS ---------------------------------------------------------------------------
 import re
+import os
 import pandas as pd
-from rapidfuzz import process, fuzz
+from rapidfuzz import fuzz
 
 # ---------- SETTINGS ---------------------------------------------------------------------------
-INPUT_FILE      = "original.xlsx"
-MASTER_FILE     = "master.xlsx"
 HEADER_ROW      = 5
-NAME_COLUMN     = "BU Owner Name"
-SEPARATOR       = "/"
-OUTPUT_FILE     = "original_cleaned.xlsx"
 THRESHOLD       = 85      # fuzzy score needed to auto-accept (0-100)
 MIN_GAP         = 4       # best match must beat the runner-up (another person) by this much
 AUTO_FIX_SINGLE = True    # fix one-word names if only one manager fits
@@ -62,91 +58,339 @@ def normalize(s):
     s = re.sub(r"\s+", " ", s).strip()
     return s
 
-# --------- Load Master List --------------------------------------------------------------------
-master = pd.read_excel(MASTER_FILE, keep_default_na=False, na_values=[""])
-officials = master["official_name"].dropna().astype(str).str.strip().tolist()
+# Create a key that ignores word order
+def reorder_key(name):
+    words = normalize(name).split()
+    return " ".join(sorted(words))
 
-key_to_official = {}      # normalized spelling -> official name
-for _, r in master.iterrows():
-    off = str(r["official_name"]).strip()
-    key_to_official[normalize(off)] = off
-    if "variants" in master.columns and pd.notna(r.get("variants")):
-        for v in str(r["variants"]).split(";"):
-            if v.strip():
-                key_to_official[normalize(v)] = off
+# Build lookup dictionaries from master.xlsx
+def build_master_lookup(master_file):
+    master = pd.read_excel(master_file)
 
-# reversed-order lookup: set of words -> official (only if unique)
-set_lookup, dup_sets = {}, set()
-for k, off in key_to_official.items():
-    fs = frozenset(k.split())
-    if fs in set_lookup and set_lookup[fs] != off:
-        dup_sets.add(fs)
-    set_lookup[fs] = off
-for fs in dup_sets:
-    del set_lookup[fs]
+    # Clean column headers
+    master.columns = master.columns.astype(str).str.strip()
 
-master_keys = list(key_to_official.keys())
+    # Check required column
+    if "official_name" not in master.columns:
+        raise ValueError(
+            "master.xlsx must contain an 'official_name' column."
+        )
 
-def match(key):
-    """Return (official or None, status, score, best_guess)."""
+    #Check optional variants column
+    if "variants" not in master.columns:
+        master["variants"] = ""
+
+    exact_lookup = {}
+    reordered_lookup = {}
+    single_word_lookup = {}
+
+    official_names = []
+
+    # Process every official name
+    for _, row in master.iterrows():
+
+        official_name = str(row["official_name"]).strip()
+
+        if not official_name or official_name.lower() == "nan":
+            continue
+
+        official_names.append(official_name)
+
+        aliases = [official_name]
+
+        # Add alternative spellings
+        if pd.notna(row["variants"]):
+            variants = str(row["variants"]).split(";")
+
+            aliases.extend(
+                variant.strip()
+                for variant in variants
+                if variant.strip()
+            )
+
+        # Add aliases to lookup dictionaries
+        for alias in aliases:
+
+            key = normalize(alias)
+
+            if not key:
+                continue
+
+            exact_lookup.setdefault(key, set()).add(official_name)
+
+            reordered_key_value = reorder_key(alias)
+
+            reordered_lookup.setdefault(
+                reordered_key_value, set()
+            ).add(official_name)
+
+            # Store single-word aliases
+            if len(key.split()) == 1:
+                single_word_lookup.setdefault(
+                    key, set()
+                ).add(official_name)
+
+    return (
+        exact_lookup,
+        reordered_lookup,
+        single_word_lookup,
+        official_names
+    )
+
+
+# Match one name against the master list
+def match_name(
+    name,
+    exact_lookup,
+    reordered_lookup,
+    single_word_lookup,
+    official_names
+):
+
+    original_name = str(name).strip()
+    key = normalize(original_name)
+
     if not key:
-        return None, "empty", 0, ""
-    # 1. exact
-    if key in key_to_official:
-        return key_to_official[key], "exact", 100, key_to_official[key]
-    # 2. reversed / reordered words
-    fs = frozenset(key.split())
-    if fs in set_lookup:
-        return set_lookup[fs], "reordered", 100, set_lookup[fs]
-    # 3. single word (first or last name only)
-    words = key.split()
-    if len(words) == 1 and AUTO_FIX_SINGLE:
-        hits = {key_to_official[k] for k in master_keys if key in k.split()}
-        if len(hits) == 1:
-            o = hits.pop()
-            return o, "single_word", 100, o
-        return None, "review: ambiguous single word", 0, "; ".join(sorted(hits))
-    # 4. fuzzy (typos), order-insensitive
-    results = process.extract(key, master_keys, scorer=fuzz.token_sort_ratio, limit=5)
-    best_key, best_score, _ = results[0]
-    best_off = key_to_official[best_key]
-    runner = max((s for k, s, _ in results[1:] if key_to_official[k] != best_off), default=0)
-    if best_score >= THRESHOLD and best_score - runner >= MIN_GAP:
-        return best_off, "fuzzy", round(best_score), best_off
-    return None, "review: low confidence", round(best_score), best_off
+        return original_name, False, "", 0
 
-# ---- split ----
-df = pd.read_excel(INPUT_FILE, sheet_name="App Overview", header=HEADER_ROW - 1, keep_default_na=False, na_values=[""])
-df["row_id"] = df.index + HEADER_ROW + 1
-split = df[["row_id", NAME_COLUMN]].copy()
-split["original"] = split[NAME_COLUMN].fillna("").astype(str).str.split(SEPARATOR)
-split = split.explode("original")
-split["original"] = split["original"].str.strip()
-split = split[split["original"] != ""]
+    # 1. Exact normalized match
+    exact_matches = exact_lookup.get(key, set())
 
-# ---- match ----
-out = split["original"].apply(lambda s: match(normalize(s)))
-split["official"]   = [o[0] for o in out]
-split["status"]     = [o[1] for o in out]
-split["score"]      = [o[2] for o in out]
-split["best_guess"] = [o[3] for o in out]
-split["final"]      = split["official"].fillna(split["original"])   # unmatched keep original text
+    if len(exact_matches) == 1:
+        return next(iter(exact_matches)), False, "Exact match", 100
 
-# ---- review list ----
-review = split[split["status"].str.startswith("review")]
-review[["row_id", "original", "best_guess", "score", "status"]] \
-    .to_excel("review.xlsx", index=False)
+    if len(exact_matches) > 1:
+        return original_name, True, "Ambiguous exact match", 100
 
-# ---- group back by row_id, in original order ----
-joined = (split
-               .groupby("row_id")["final"]
-               .agg(lambda x: f" {SEPARATOR} ".join(x)))
-flagged = split[split["status"].str.startswith("review")].groupby("row_id").size()
+    # 2. Reordered words match
+    reordered_matches = reordered_lookup.get(
+        reorder_key(original_name), set()
+    )
 
-clean = df["row_id"].map(joined).fillna(df[NAME_COLUMN])
-clean.to_frame(name=NAME_COLUMN + "_clean").to_excel(
-    OUTPUT_FILE, index=False, startrow=HEADER_ROW - 1)
+    if len(reordered_matches) == 1:
+        return next(iter(reordered_matches)), False, "Reordered match", 100
 
-print(split["status"].value_counts().to_string())
-print(f"\nSaved {OUTPUT_FILE} and review.xlsx ({len(review)} names to check).")
-print("To fix review items: add the spelling to the 'variants' column in master.xlsx, then rerun.")
+    if len(reordered_matches) > 1:
+        return original_name, True, "Ambiguous reordered match", 100
+
+    # 3. Single-word match
+    if AUTO_FIX_SINGLE and len(key.split()) == 1:
+
+        single_matches = set()
+
+        # Check whether the input matches a word in an official name
+        for official_name in official_names:
+
+            official_words = normalize(official_name).split()
+
+            if key in official_words:
+                single_matches.add(official_name)
+
+        # Only automatically match if exactly one official name fits
+        if len(single_matches) == 1:
+            return (
+                next(iter(single_matches)),
+                False,
+                "Unique single-word match",
+                100
+            )
+
+        if len(single_matches) > 1:
+            return (
+                original_name,
+                True,
+                "Ambiguous single-word match",
+                0
+            )
+
+    # 4. Fuzzy matching
+    # Find the highest score for each official name
+    scores = {}
+
+    for alias_key, matched_names in exact_lookup.items():
+
+        score = fuzz.token_sort_ratio(key, alias_key)
+
+        for official_name in matched_names:
+
+            scores[official_name] = max(
+                scores.get(official_name, 0),
+                score
+            )
+
+    ranked_matches = sorted(
+        scores.items(),
+        key=lambda item: item[1],
+        reverse=True
+    )
+
+    if not ranked_matches:
+        return original_name, True, "No match found", 0
+
+    best_name, best_score = ranked_matches[0]
+
+    second_score = (
+        ranked_matches[1][1]
+        if len(ranked_matches) > 1
+        else 0
+    )
+
+    score_gap = best_score - second_score
+
+    # Only accept a fuzzy match when confidence is sufficient
+    if best_score >= THRESHOLD and score_gap >= MIN_GAP:
+        return best_name, False, "Fuzzy match", best_score
+
+    return (
+        original_name,
+        True,
+        "Uncertain fuzzy match",
+        best_score
+    )
+
+
+# Main cleaning function
+def process_cleaning(
+    input_file,
+    master_file,
+    output_folder,
+    sheet_name,
+    name_column,
+    separator
+):
+
+    # Read original Excel file
+    df = pd.read_excel(
+        input_file,
+        sheet_name=sheet_name,
+        header=HEADER_ROW - 1
+    )
+
+    # Clean column headers
+    df.columns = df.columns.astype(str).str.strip()
+
+    # Check selected name column
+    if name_column not in df.columns:
+        raise ValueError(
+            f"Column '{name_column}' not found. "
+            f"Available columns: {list(df.columns)}"
+        )
+
+    # Build master lookup dictionaries
+    (
+        exact_lookup,
+        reordered_lookup,
+        single_word_lookup,
+        official_names
+    ) = build_master_lookup(master_file)
+
+    # Store cleaned names and review information
+    cleaned_values = []
+    review_records = []
+
+    # Process each original Excel row
+    for index, value in df[name_column].items():
+
+        excel_row = index + HEADER_ROW + 1
+
+        # Preserve empty cells
+        if pd.isna(value) or str(value).strip() == "":
+            cleaned_values.append(value)
+            continue
+
+        original_names = str(value).split(separator)
+
+        cleaned_names = []
+        row_needs_review = False
+
+        # Process each individual name
+        for original_name in original_names:
+
+            original_name = original_name.strip()
+
+            if not original_name:
+                continue
+
+            (
+                cleaned_name,
+                needs_review,
+                match_reason,
+                match_score
+            ) = match_name(
+                original_name,
+                exact_lookup,
+                reordered_lookup,
+                single_word_lookup,
+                official_names
+            )
+
+            cleaned_names.append(cleaned_name)
+
+            if needs_review:
+
+                row_needs_review = True
+
+                review_records.append({
+                    "row_id": excel_row,
+                    "original_name": original_name,
+                    "suggested_name": "",
+                    "match_reason": match_reason,
+                    "match_score": match_score
+                })
+
+        # Rejoin names using the original separator
+        cleaned_values.append(
+            f" {separator} ".join(cleaned_names)
+        )
+
+        # Store whether this row needs review
+        if row_needs_review:
+            pass
+
+    # Add cleaned names to original dataframe
+    df[f"{name_column}_clean"] = cleaned_values
+
+    # Create output folder
+    os.makedirs(output_folder, exist_ok=True)
+
+    # Define output paths
+    cleaned_output = os.path.join(
+        output_folder,
+        "original_cleaned.xlsx"
+    )
+
+    review_output = os.path.join(
+        output_folder,
+        "review.xlsx"
+    )
+
+    # Export cleaned Excel file
+    df.to_excel(
+        cleaned_output,
+        index=False
+    )
+
+    # Export names requiring manual review
+    review_df = pd.DataFrame(
+        review_records,
+        columns=[
+            "row_id",
+            "original_name",
+            "suggested_name",
+            "match_reason",
+            "match_score"
+        ]
+    )
+
+    review_df.to_excel(
+        review_output,
+        index=False
+    )
+
+    # Return processing information
+    return {
+        "cleaned_file": cleaned_output,
+        "review_file": review_output,
+        "total_rows": len(df),
+        "names_needing_review": len(review_records)
+    }
