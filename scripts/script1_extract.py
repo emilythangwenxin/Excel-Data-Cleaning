@@ -31,15 +31,9 @@ Requires: pandas, openpyxl
 
 #--------------------IMPORTS---------------------------
 import re
+import os
 import pandas as pd
 
-
-#--------------------SETTINGS--------------------------
-INPUT_FILE = "original.xlsx"
-HEADER_ROW = 5
-NAME_COLUMN = "Infra/ Platform Owner Name"
-SEPARATOR = "/"
-SHEET_NAME = "App Overview"
 
 
 #--------------------CLEANING-------------------------
@@ -49,29 +43,100 @@ def normalize(s):
     s = re.sub(r"\s+", " ", s).strip()              # collapse spaces
     return s
 
-df = pd.read_excel(INPUT_FILE, sheet_name=SHEET_NAME, header=HEADER_ROW - 1)
-df.columns = df.columns.astype(str).str.strip()      # remove stray spaces in headers
-if NAME_COLUMN not in df.columns:
-    raise SystemExit(f"Column '{NAME_COLUMN}' not found.\n"
-                     f"Columns read (with HEADER_ROW={HEADER_ROW}): {list(df.columns)}\n"
-                     f"Fix NAME_COLUMN or HEADER_ROW at the top of the script.")
+# Main extraction function
+def process_extraction(
+    input_file,
+    output_folder,
+    sheet_name,
+    header_row,
+    name_column,
+    separator
+):
 
-df["row_id"] = df.index + HEADER_ROW + 1                       
+    # Read the selected Excel sheet
+    df = pd.read_excel(
+        input_file,
+        sheet_name=sheet_name,
+        header=header_row - 1
+    )
 
-split = df[["row_id", NAME_COLUMN]].copy()
-split["name"] = split[NAME_COLUMN].fillna("").astype(str).str.split(SEPARATOR)
-split = split.explode("name")                       # Each separated name is in it's own row
-split["name"] = split["name"].str.strip()           # Removes whitespace at front and back
-split = split[split["name"] != ""]                  # Removes empty rows (Trailing Slash / Double Slash)
-split["key"] = split["name"].apply(normalize)       # Creates key columns (Contains cleaned data)
+    # Remove unnecessary spaces from column headers
+    df.columns = df.columns.astype(str).str.strip()
 
-split[["row_id", "name", "key"]].to_excel("split_names.xlsx", index=False)
+    # Check whether the selected name column exists
+    if name_column not in df.columns:
+        raise ValueError(
+            f"Column '{name_column}' not found. "
+            f"Columns available: {list(df.columns)}"
+        )
 
-candidates = (split.groupby("key")
-                   .agg(count=("key", "size"), example=("name", "first"))
-                   .reset_index()
-                   .sort_values("count", ascending=False))  # Collapses the split table into one row per unique spelling, with a count of how often it appears
-candidates.to_excel("candidates.xlsx", index=False)
+    # Preserve original Excel row numbers
+    df["row_id"] = df.index + header_row + 1
 
-print(f"{len(split)} name rows, {len(candidates)} unique spellings.")   # Counts the rows in the split table (total number of names found (duplicates included))
-print("Next: build master.xlsx (column 'official_name', optional 'variants' separated by ;)")   # Creates a message reminder to continue with the next steps
+    # Keep only the row ID and selected name column
+    split = df[["row_id", name_column]].copy()
+
+    # Split names using the separator provided by the user
+    split["name"] = (
+        split[name_column]
+        .fillna("")
+        .astype(str)
+        .str.split(separator)
+    )
+
+    # Convert each separated name into its own row
+    split = split.explode("name")
+
+    # Remove leading and trailing spaces
+    split["name"] = split["name"].str.strip()
+
+    # Remove empty names
+    split = split[split["name"] != ""]
+
+    # Generate normalized names for comparison
+    split["key"] = split["name"].apply(normalize)
+
+    # Create output folder if it does not exist
+    os.makedirs(output_folder, exist_ok=True)
+
+    # Define output file paths
+    split_output = os.path.join(
+        output_folder,
+        "split_names.xlsx"
+    )
+
+    candidates_output = os.path.join(
+        output_folder,
+        "candidates.xlsx"
+    )
+
+    # Export extracted names
+    split[["row_id", "name", "key"]].to_excel(
+        split_output,
+        index=False
+    )
+
+    # Group identical normalized names and count occurrences
+    candidates = (
+        split.groupby("key")
+        .agg(
+            count=("key", "size"),
+            example=("name", "first")
+        )
+        .reset_index()
+        .sort_values("count", ascending=False)
+    )
+
+    # Export candidate names
+    candidates.to_excel(
+        candidates_output,
+        index=False
+    )
+
+    # Return output information to the caller
+    return {
+        "split_file": split_output,
+        "candidates_file": candidates_output,
+        "total_names": len(split),
+        "unique_spellings": len(candidates)
+    }
